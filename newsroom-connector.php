@@ -3,7 +3,7 @@
  * Plugin Name:       Newsroom
  * Plugin URI:        https://github.com/rantbot/newsroom-wordpress
  * Description:       Run this site from your Newsroom. Articles you publish there show up here as posts, with their photo, section, and byline, and posts you write or edit here show up in the Newsroom, so both stay in sync.
- * Version:           1.3.1
+ * Version:           1.3.2
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            High Desert Taste
@@ -38,6 +38,44 @@ final class Newsroom_Connector {
 		add_filter( 'pre_set_site_transient_update_plugins', array( __CLASS__, 'check_update' ) );
 		add_filter( 'plugins_api', array( __CLASS__, 'update_info' ), 10, 3 );
 		add_filter( 'auto_update_plugin', array( __CLASS__, 'auto_update' ), 10, 2 );
+		add_action( 'wp', array( __CLASS__, 'quiet_audio' ) );
+	}
+
+	// Leaves out "listen to this article" players on posts in the chosen categories (Obituaries, say).
+	public static function quiet_audio() {
+		$cats = array_filter( array_map( 'trim', explode( ',', (string) self::settings()['no_audio'] ) ) );
+		if ( ! $cats || ! is_singular( 'post' ) || ! has_category( $cats, get_queried_object_id() ) ) {
+			return;
+		}
+		$players = 'instaread|beyondwords|trinity|speechkit|ad-auris|audioeye-tts';
+		add_filter(
+			'script_loader_tag',
+			function ( $tag, $handle, $src ) use ( $players ) {
+				return preg_match( '#' . $players . '#i', $src . ' ' . $handle ) ? '' : $tag;
+			},
+			10,
+			3
+		);
+		add_filter(
+			'the_content',
+			function ( $html ) use ( $players ) {
+				return preg_replace( '#<iframe[^>]*(' . $players . ')[^>]*>\s*</iframe>#i', '', $html );
+			},
+			9999
+		);
+		add_action(
+			'wp_head',
+			function () {
+				echo '<style id="newsroom-no-audio">[class*="instaread"],[class*="beyondwords"],[class*="trinity-tts"],[id*="beyondwords"],[id*="trinity"]{display:none!important}</style>';
+			}
+		);
+		// a player added straight to the page, outside the post text, is taken out as the page is sent
+		ob_start(
+			function ( $page ) use ( $players ) {
+				$page = preg_replace( '#<script[^>]*src=["\'][^"\']*(' . $players . ')[^"\']*["\'][^>]*>\s*</script>#i', '', $page );
+				return preg_replace( '#<iframe[^>]*(' . $players . ')[^>]*>\s*</iframe>#i', '', $page );
+			}
+		);
 	}
 
 	const REPO = 'rantbot/newsroom-wordpress';
@@ -110,6 +148,7 @@ final class Newsroom_Connector {
 				'connected' => 0,
 				'author'    => 0,
 				'last'      => 0,
+				'no_audio'  => '',
 			)
 		);
 	}
@@ -654,7 +693,12 @@ final class Newsroom_Connector {
 			wp_die( 'You can’t do that.' );
 		}
 		check_admin_referer( 'newsroom_save' );
-		self::update( array( 'author' => absint( $_POST['author'] ?? 0 ) ) );
+		self::update(
+			array(
+				'author'   => absint( $_POST['author'] ?? 0 ),
+				'no_audio' => sanitize_text_field( wp_unslash( (string) ( $_POST['no_audio'] ?? '' ) ) ),
+			)
+		);
 		wp_safe_redirect( admin_url( 'options-general.php?page=newsroom&newsroom=saved' ) );
 		exit;
 	}
@@ -686,7 +730,9 @@ final class Newsroom_Connector {
 			wp_nonce_field( 'newsroom_save' );
 			echo '<table class="form-table"><tr><th scope="row"><label for="newsroom-author">Post as</label></th><td>';
 			wp_dropdown_users( array( 'name' => 'author', 'id' => 'newsroom-author', 'selected' => (int) $s['author'], 'show_option_none' => 'The first administrator', 'option_none_value' => 0, 'capability' => array( 'edit_posts' ) ) );
-			echo '<p class="description">The WordPress account that owns the posts. Readers see the Newsroom byline either way.</p></td></tr></table>';
+			echo '<p class="description">The WordPress account that owns the posts. Readers see the Newsroom byline either way.</p></td></tr>';
+			echo '<tr><th scope="row"><label for="newsroom-no-audio">No listen player on</label></th><td><input type="text" class="regular-text" name="no_audio" id="newsroom-no-audio" value="' . esc_attr( $s['no_audio'] ) . '" placeholder="Obituaries">';
+			echo '<p class="description">Categories, separated by commas. Posts in these categories don’t show a “listen to this article” audio player (Instaread, BeyondWords, and similar). Every other post keeps it.</p></td></tr></table>';
 			submit_button( 'Save' );
 			echo '</form><form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '"><input type="hidden" name="action" value="newsroom_disconnect">';
 			wp_nonce_field( 'newsroom_disconnect' );
