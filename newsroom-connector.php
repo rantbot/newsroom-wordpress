@@ -2,8 +2,8 @@
 /**
  * Plugin Name:       Newsroom
  * Plugin URI:        https://github.com/rantbot/newsroom-wordpress
- * Description:       Publish to this site from your Newsroom. Articles you publish there show up here as posts, with their photo, section, and byline, and stay in sync when you edit or take them down.
- * Version:           1.0.0
+ * Description:       Run this site from your Newsroom. Articles you publish there show up here as posts, with their photo, section, and byline, and posts you write or edit here show up in the Newsroom, so both stay in sync.
+ * Version:           1.1.0
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            High Desert Taste
@@ -17,7 +17,9 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 final class Newsroom_Connector {
 	const OPTION  = 'newsroom_connector';
-	const VERSION = '1.0.0';
+	const VERSION = '1.1.0';
+	// true while a request from the Newsroom is saving a post, so that save isn't sent back to it
+	private static $receiving = false;
 	const NS      = 'newsroom/v1';
 
 	public static function init() {
@@ -29,6 +31,9 @@ final class Newsroom_Connector {
 		add_filter( 'the_author', array( __CLASS__, 'byline' ) );
 		add_filter( 'get_the_author_display_name', array( __CLASS__, 'byline' ) );
 		add_filter( 'plugin_action_links_' . plugin_basename( __FILE__ ), array( __CLASS__, 'action_link' ) );
+		add_action( 'save_post_post', array( __CLASS__, 'changed' ), 20, 2 );
+		add_action( 'wp_trash_post', array( __CLASS__, 'trashed' ) );
+		add_action( 'before_delete_post', array( __CLASS__, 'trashed' ) );
 	}
 
 	public static function settings() {
@@ -56,6 +61,8 @@ final class Newsroom_Connector {
 		register_rest_route( self::NS, '/ping', array( 'methods' => 'POST', 'callback' => array( __CLASS__, 'ping' ), 'permission_callback' => array( __CLASS__, 'signed' ) ) );
 		register_rest_route( self::NS, '/posts', array( 'methods' => 'POST', 'callback' => array( __CLASS__, 'upsert' ), 'permission_callback' => array( __CLASS__, 'signed' ) ) );
 		register_rest_route( self::NS, '/unpublish', array( 'methods' => 'POST', 'callback' => array( __CLASS__, 'unpublish' ), 'permission_callback' => array( __CLASS__, 'signed' ) ) );
+		register_rest_route( self::NS, '/list', array( 'methods' => 'POST', 'callback' => array( __CLASS__, 'list_posts' ), 'permission_callback' => array( __CLASS__, 'signed' ) ) );
+		register_rest_route( self::NS, '/categories', array( 'methods' => 'POST', 'callback' => array( __CLASS__, 'categories' ), 'permission_callback' => array( __CLASS__, 'signed' ) ) );
 		register_rest_route( self::NS, '/disconnect', array( 'methods' => 'POST', 'callback' => array( __CLASS__, 'remote_disconnect' ), 'permission_callback' => array( __CLASS__, 'signed' ) ) );
 	}
 
@@ -131,11 +138,20 @@ final class Newsroom_Connector {
 	}
 
 	// [text](https://…) links, ## headings and > quotes, the way the Newsroom writes paragraphs.
-	private static function content( $paragraphs ) {
-		$out = array();
+	// A paragraph like {{wp:3 image}} stands for a block the Newsroom can't edit (a photo, an embed,
+	// a gallery, a list). It's put back exactly as it was, from what export_content() kept.
+	private static function content( $paragraphs, $post_id = 0 ) {
+		$kept = $post_id ? (array) get_post_meta( $post_id, '_newsroom_blocks', true ) : array();
+		$out  = array();
 		foreach ( (array) $paragraphs as $p ) {
 			$p = trim( (string) $p );
 			if ( '' === $p ) {
+				continue;
+			}
+			if ( preg_match( '/^\{\{wp:(\d+)[^}]*\}\}$/', $p, $m ) ) {
+				if ( isset( $kept[ (int) $m[1] ] ) ) {
+					$out[] = $kept[ (int) $m[1] ];
+				}
 				continue;
 			}
 			$html = esc_html( $p );
@@ -147,16 +163,171 @@ final class Newsroom_Connector {
 				$html
 			);
 			if ( preg_match( '/^#{2,3}\s+(.*)$/', $html, $m ) ) {
-				$out[] = "<!-- wp:heading -->\n<h2 class=\"wp-block-heading\">" . $m[1] . "</h2>\n<!-- /wp:heading -->";
-			} elseif ( preg_match( '/^&gt;\s*(.*)$/', $html, $m ) ) {
-				$out[] = "<!-- wp:quote -->\n<blockquote class=\"wp-block-quote\"><p>" . $m[1] . "</p></blockquote>\n<!-- /wp:quote -->";
+				$out[] = wp_kses_post( "<!-- wp:heading -->\n<h2 class=\"wp-block-heading\">" . $m[1] . "</h2>\n<!-- /wp:heading -->" );
+			} elseif ( preg_match( '/^&gt;\s*(.*)$/s', $html, $m ) ) {
+				$out[] = wp_kses_post( "<!-- wp:quote -->\n<blockquote class=\"wp-block-quote\"><p>" . str_replace( "\n", '<br>', $m[1] ) . "</p></blockquote>\n<!-- /wp:quote -->" );
 			} else {
 				// a single line break inside a paragraph (service times, survivor lists) stays a line break
-				$html  = str_replace( "\n", "<br>", $html );
-				$out[] = "<!-- wp:paragraph -->\n<p>" . $html . "</p>\n<!-- /wp:paragraph -->";
+				$html  = str_replace( "\n", '<br>', $html );
+				$out[] = wp_kses_post( "<!-- wp:paragraph -->\n<p>" . $html . "</p>\n<!-- /wp:paragraph -->" );
 			}
 		}
-		return wp_kses_post( implode( "\n\n", $out ) );
+		return implode( "\n\n", $out );
+	}
+
+	// HTML to the Newsroom's plain text: links become [text](url), line breaks stay, other tags go.
+	private static function inline( $html ) {
+		$html = preg_replace_callback(
+			'#<a\b[^>]*href=(["\'])([^"\']+)\1[^>]*>(.*?)</a>#is',
+			function ( $m ) {
+				$t = trim( wp_strip_all_tags( $m[3] ) );
+				return preg_match( '#^https?://#', $m[2] ) && '' !== $t ? '[' . $t . '](' . $m[2] . ')' : $t;
+			},
+			$html
+		);
+		$html = preg_replace( '#<br\s*/?>#i', "\n", $html );
+		return trim( html_entity_decode( wp_strip_all_tags( $html ), ENT_QUOTES, 'UTF-8' ) );
+	}
+
+	// A post's content as Newsroom paragraphs. Paragraphs, headings, and quotes become text the
+	// Newsroom can edit. Everything else is kept here, untouched, and stands in as {{wp:N kind}}.
+	private static function export_content( $post_id, $content ) {
+		$paras = array();
+		$kept  = array();
+		$keep  = function ( $raw, $kind ) use ( &$paras, &$kept ) {
+			$n          = count( $kept );
+			$kept[ $n ] = $raw;
+			$paras[]    = '{{wp:' . $n . ' ' . $kind . '}}';
+		};
+		$blocks = parse_blocks( (string) $content );
+		$named  = array_filter( $blocks, function ( $b ) { return ! empty( $b['blockName'] ); } );
+		if ( ! $named ) {
+			// classic editor content
+			preg_match_all( '#<p\b[^>]*>.*?</p>|<h[1-6]\b[^>]*>.*?</h[1-6]>|<blockquote\b.*?</blockquote>|<(ul|ol|figure|div|table|iframe|script)\b.*?</\1>|<img\b[^>]*>|\[[a-z_]+[^\]]*\](?:.*?\[/[a-z_]+\])?#is', wpautop( (string) $content ), $m );
+			foreach ( $m[0] as $chunk ) {
+				if ( preg_match( '#^<p\b#i', $chunk ) && ! preg_match( '#<(img|iframe|script|video|audio)\b#i', $chunk ) ) {
+					$t = self::inline( $chunk );
+					if ( '' !== $t ) {
+						$paras[] = $t;
+					}
+				} elseif ( preg_match( '#^<h[1-6]#i', $chunk ) ) {
+					$paras[] = '## ' . self::inline( $chunk );
+				} elseif ( preg_match( '#^<blockquote#i', $chunk ) ) {
+					$paras[] = '> ' . self::inline( $chunk );
+				} else {
+					$keep( $chunk, preg_match( '#<img\b#i', $chunk ) ? 'photo' : ( preg_match( '#^\[#', $chunk ) ? 'shortcode' : 'html' ) );
+				}
+			}
+		} else {
+			foreach ( $blocks as $b ) {
+				$name = (string) $b['blockName'];
+				if ( '' === $name && '' === trim( (string) $b['innerHTML'] ) ) {
+					continue;
+				}
+				if ( 'core/paragraph' === $name ) {
+					$t = self::inline( $b['innerHTML'] );
+					if ( '' !== $t ) {
+						$paras[] = $t;
+					}
+				} elseif ( 'core/heading' === $name ) {
+					$paras[] = '## ' . self::inline( $b['innerHTML'] );
+				} elseif ( 'core/quote' === $name && ! preg_match( '#<(img|iframe)\b#i', serialize_block( $b ) ) ) {
+					$paras[] = '> ' . self::inline( implode( "\n", array_map( 'serialize_block', $b['innerBlocks'] ) ) ?: $b['innerHTML'] );
+				} else {
+					$kind = preg_replace( '#^core/#', '', $name ? $name : 'html' );
+					$keep( serialize_block( $b ), $kind );
+				}
+			}
+		}
+		update_post_meta( $post_id, '_newsroom_blocks', wp_slash( $kept ) );
+		return $paras;
+	}
+
+	private static function export( $post ) {
+		$thumb = (int) get_post_thumbnail_id( $post );
+		$date  = '0000-00-00 00:00:00' === $post->post_date_gmt ? get_gmt_from_date( $post->post_date ) : $post->post_date_gmt;
+		return array(
+			'post_id'      => (int) $post->ID,
+			'newsroom_id'  => (string) get_post_meta( $post->ID, '_newsroom_id', true ),
+			'title'        => html_entity_decode( $post->post_title, ENT_QUOTES, 'UTF-8' ),
+			'excerpt'      => html_entity_decode( $post->post_excerpt, ENT_QUOTES, 'UTF-8' ),
+			'paragraphs'   => self::export_content( $post->ID, $post->post_content ),
+			'status'       => $post->post_status,
+			'date_gmt'     => $date,
+			'modified_gmt' => $post->post_modified_gmt,
+			'slug'         => $post->post_name,
+			'categories'   => wp_get_post_categories( $post->ID, array( 'fields' => 'names' ) ),
+			'tags'         => wp_get_post_tags( $post->ID, array( 'fields' => 'names' ) ),
+			'author'       => get_the_author_meta( 'display_name', $post->post_author ),
+			'byline'       => (string) get_post_meta( $post->ID, '_newsroom_byline', true ),
+			'url'          => get_permalink( $post ),
+			'image'        => $thumb ? array(
+				'attachment_id' => $thumb,
+				'url'           => wp_get_attachment_image_url( $thumb, 'large' ),
+				'alt'           => (string) get_post_meta( $thumb, '_wp_attachment_image_alt', true ),
+				'caption'       => (string) wp_get_attachment_caption( $thumb ),
+			) : null,
+		);
+	}
+
+	public static function list_posts( WP_REST_Request $request ) {
+		$since = preg_match( '/^\d{4}-\d\d-\d\d$/', (string) $request->get_param( 'since' ) ) ? $request->get_param( 'since' ) : gmdate( 'Y-m-d', time() - 30 * DAY_IN_SECONDS );
+		$posts = get_posts(
+			array(
+				'post_type'      => 'post',
+				'post_status'    => array( 'publish', 'draft', 'pending', 'future' ),
+				'posts_per_page' => min( 100, max( 1, (int) $request->get_param( 'limit' ) ?: 50 ) ),
+				'paged'          => max( 1, (int) $request->get_param( 'page' ) ),
+				'date_query'     => array( array( 'column' => 'post_modified_gmt', 'after' => $since ) ),
+				'orderby'        => 'date',
+				'order'          => 'DESC',
+			)
+		);
+		return array( 'posts' => array_map( array( __CLASS__, 'export' ), $posts ) );
+	}
+
+	public static function categories() {
+		return array( 'categories' => array_values( wp_list_pluck( get_categories( array( 'hide_empty' => false ) ), 'name' ) ) );
+	}
+
+	// Tells the Newsroom about a change made here. Signed like the Newsroom's own requests, and sent
+	// without waiting, so saving a post never slows down.
+	private static function notify( $payload ) {
+		$s = self::settings();
+		if ( ! $s['secret'] || ! $s['newsroom'] ) {
+			return;
+		}
+		$body = wp_json_encode( $payload );
+		$ts   = (string) time();
+		wp_remote_post(
+			$s['newsroom'] . '/api/wp/hook',
+			array(
+				'blocking' => false,
+				'timeout'  => 3,
+				'body'     => $body,
+				'headers'  => array(
+					'content-type'         => 'application/json',
+					'x-newsroom-site'      => $s['site_id'],
+					'x-newsroom-timestamp' => $ts,
+					'x-newsroom-signature' => hash_hmac( 'sha256', $ts . '.' . $body, $s['secret'] ),
+				),
+			)
+		);
+	}
+
+	public static function changed( $post_id, $post ) {
+		if ( self::$receiving || wp_is_post_revision( $post_id ) || wp_is_post_autosave( $post_id ) || in_array( $post->post_status, array( 'auto-draft', 'inherit', 'trash' ), true ) ) {
+			return;
+		}
+		self::notify( array( 'post' => self::export( $post ) ) );
+	}
+
+	public static function trashed( $post_id ) {
+		$post = get_post( $post_id );
+		if ( self::$receiving || ! $post || 'post' !== $post->post_type ) {
+			return;
+		}
+		self::notify( array( 'deleted' => true, 'post_id' => (int) $post_id, 'newsroom_id' => (string) get_post_meta( $post_id, '_newsroom_id', true ) ) );
 	}
 
 	private static function category( $name ) {
@@ -222,7 +393,7 @@ final class Newsroom_Connector {
 		$s       = self::settings();
 		$status  = in_array( $a['status'] ?? '', array( 'publish', 'draft', 'future' ), true ) ? $a['status'] : 'draft';
 		$when    = ! empty( $a['publishedAt'] ) ? (int) ( $a['publishedAt'] / 1000 ) : time();
-		$post_id = self::find( $id );
+		$post_id = ! empty( $a['post_id'] ) && 'post' === get_post_type( (int) $a['post_id'] ) ? (int) $a['post_id'] : self::find( $id );
 		$author  = (int) $s['author'] ? (int) $s['author'] : ( $post_id ? (int) get_post_field( 'post_author', $post_id ) : 0 );
 		if ( ! $author ) {
 			$admins = get_users( array( 'role' => 'administrator', 'number' => 1, 'fields' => 'ID' ) );
@@ -232,7 +403,7 @@ final class Newsroom_Connector {
 			'post_type'     => 'post',
 			'post_title'    => sanitize_text_field( (string) $a['headline'] ),
 			'post_excerpt'  => sanitize_textarea_field( (string) ( $a['dek'] ?? '' ) ),
-			'post_content'  => self::content( $a['body'] ?? array() ),
+			'post_content'  => self::content( $a['body'] ?? array(), $post_id ),
 			'post_status'   => $status,
 			'post_author'   => $author,
 			'post_date_gmt' => gmdate( 'Y-m-d H:i:s', $when ),
@@ -244,18 +415,26 @@ final class Newsroom_Connector {
 			$post['post_name'] = sanitize_title( (string) $a['slug'] );
 		}
 		if ( $post_id ) {
+			// the person who owns a post in WordPress stays its owner
+			unset( $post['post_author'] );
 			$post['ID'] = $post_id;
-			$result     = wp_update_post( wp_slash( $post ), true );
-		} else {
-			$result = wp_insert_post( wp_slash( $post ), true );
 		}
+		// the Newsroom's own text is already escaped above, and kept blocks (embeds, galleries) are
+		// this site's own, so WordPress's filter would only strip things like video embeds
+		self::$receiving = true;
+		kses_remove_filters();
+		$result = $post_id ? wp_update_post( wp_slash( $post ), true ) : wp_insert_post( wp_slash( $post ), true );
+		kses_init_filters();
+		self::$receiving = false;
 		if ( is_wp_error( $result ) ) {
 			return new WP_Error( 'newsroom_save', $result->get_error_message(), array( 'status' => 500 ) );
 		}
 		$post_id = (int) $result;
 		update_post_meta( $post_id, '_newsroom_id', $id );
 		update_post_meta( $post_id, '_newsroom_byline', sanitize_text_field( (string) ( $a['byline'] ?? '' ) ) );
-		self::image( $post_id, $a['image'] ?? array() );
+		if ( empty( $a['image']['keep'] ) ) {
+			self::image( $post_id, $a['image'] ?? array() );
+		}
 		self::update( array( 'last' => time() ) );
 		return array(
 			'ok'      => true,
@@ -269,8 +448,13 @@ final class Newsroom_Connector {
 	public static function unpublish( WP_REST_Request $request ) {
 		$id      = sanitize_key( (string) $request->get_param( 'id' ) );
 		$post_id = $id ? self::find( $id ) : 0;
+		if ( ! $post_id && $request->get_param( 'post_id' ) ) {
+			$post_id = 'post' === get_post_type( (int) $request->get_param( 'post_id' ) ) ? (int) $request->get_param( 'post_id' ) : 0;
+		}
 		if ( $post_id ) {
+			self::$receiving = true;
 			wp_update_post( array( 'ID' => $post_id, 'post_status' => 'draft' ) );
+			self::$receiving = false;
 		}
 		return array( 'ok' => true, 'post_id' => $post_id );
 	}
@@ -367,7 +551,7 @@ final class Newsroom_Connector {
 			echo '<div class="notice notice-error"><p>Paste your Newsroom’s address, starting with https://</p></div>';
 		}
 		if ( $s['secret'] ) {
-			echo '<p>This site is connected to the Newsroom at <strong>' . esc_html( $host ) . '</strong>. Articles published there show up here as posts, and stay in sync when they’re edited or taken down. Choose in the Newsroom whether they go live right away or wait here as drafts.</p>';
+			echo '<p>This site is connected to the Newsroom at <strong>' . esc_html( $host ) . '</strong>. Articles published there show up here as posts, and posts written or edited here show up there, so both stay in sync. Choose in the Newsroom whether its articles go live right away or wait here as drafts.</p>';
 			if ( $s['last'] ) {
 				echo '<p class="description">Last article received ' . esc_html( human_time_diff( (int) $s['last'] ) ) . ' ago.</p>';
 			}

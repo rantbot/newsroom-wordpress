@@ -1,6 +1,6 @@
 # Newsroom for WordPress
 
-A WordPress plugin that lets a publisher post to their WordPress site from their Newsroom. Articles published in the Newsroom show up as posts with their photo, section (as a category), summary (as the excerpt), and byline. Edits update the same post, and taking an article down turns the post back into a draft.
+A WordPress plugin that lets a publisher run their WordPress site from their Newsroom. Articles published in the Newsroom show up as posts with their photo, section (as a category), summary (as the excerpt), and byline. Edits update the same post, and taking an article down turns the post back into a draft. Posts written or edited in WordPress show up in the Newsroom too, and blocks the Newsroom can't edit (photos, embeds, galleries, lists) are kept exactly as they are.
 
 ## Install
 
@@ -12,7 +12,7 @@ A WordPress plugin that lets a publisher post to their WordPress site from their
 
 Pairing uses a one-time code that expires in 15 minutes. The Newsroom then sends a secret straight to the plugin, and every request after that is signed with it (HMAC-SHA256 of the timestamp and body). Requests older than five minutes are refused, and photos are only downloaded from the connected Newsroom.
 
-The plugin adds these routes under `/wp-json/newsroom/v1/` (also reachable as `?rest_route=`): `pair`, `ping`, `posts`, `unpublish`, and `disconnect`. Posts are matched to Newsroom articles by the `_newsroom_id` post meta, so sending an article again never makes a duplicate.
+The plugin adds these routes under `/wp-json/newsroom/v1/` (also reachable as `?rest_route=`): `pair`, `ping`, `posts`, `unpublish`, `list`, `categories`, and `disconnect`. When a post is saved, trashed, or deleted in WordPress, the plugin tells the Newsroom at `/api/wp/hook`, signed the same way. Saves that come from the Newsroom aren't sent back. Posts are matched to Newsroom articles by the `_newsroom_id` post meta, so sending an article again never makes a duplicate.
 
 ## Releasing a new version
 
