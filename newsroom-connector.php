@@ -3,7 +3,7 @@
  * Plugin Name:       Newsroom
  * Plugin URI:        https://github.com/rantbot/newsroom-wordpress
  * Description:       Run this site from your Newsroom. Articles you publish there show up here as posts, with their photo, section, and byline, and posts you write or edit here show up in the Newsroom, so both stay in sync.
- * Version:           1.4.0
+ * Version:           1.4.1
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            High Desert Taste
@@ -96,7 +96,8 @@ final class Newsroom_Connector {
 		$body = is_wp_error( $r ) || 200 !== wp_remote_retrieve_response_code( $r ) ? null : json_decode( wp_remote_retrieve_body( $r ), true );
 		if ( is_array( $body ) && ! empty( $body['tag_name'] ) ) {
 			foreach ( (array) ( $body['assets'] ?? array() ) as $a ) {
-				if ( 'newsroom-connector.zip' === ( $a['name'] ?? '' ) ) {
+				// only a zip published in this repo's own releases is ever installed
+				if ( 'newsroom-connector.zip' === ( $a['name'] ?? '' ) && 0 === strpos( (string) ( $a['browser_download_url'] ?? '' ), 'https://github.com/' . self::REPO . '/releases/download/' ) ) {
 					$out = array( 'version' => ltrim( (string) $body['tag_name'], 'v' ), 'package' => (string) $a['browser_download_url'], 'url' => (string) ( $body['html_url'] ?? '' ), 'notes' => (string) ( $body['body'] ?? '' ) );
 				}
 			}
@@ -183,18 +184,25 @@ final class Newsroom_Connector {
 		register_rest_route( self::NS, '/disconnect', array( 'methods' => 'POST', 'callback' => array( __CLASS__, 'remote_disconnect' ), 'permission_callback' => array( __CLASS__, 'signed' ) ) );
 	}
 
-	// Every call after pairing is signed with the shared secret: HMAC-SHA256 of "timestamp.body".
+	// Every call after pairing is signed with the shared secret: HMAC-SHA256 of
+	// "timestamp.route.body", so a signed request only works for the one action it was signed for.
+	// Each signature works once, and only for five minutes.
 	public static function signed( WP_REST_Request $request ) {
-		$s      = self::settings();
-		$ts     = (int) $request->get_header( 'x_newsroom_timestamp' );
-		$sig    = (string) $request->get_header( 'x_newsroom_signature' );
-		if ( ! $s['secret'] || ! $ts || ! $sig || abs( time() - $ts ) > 300 ) {
+		$s   = self::settings();
+		$ts  = (int) $request->get_header( 'x_newsroom_timestamp' );
+		$sig = strtolower( (string) $request->get_header( 'x_newsroom_signature_v2' ) );
+		if ( ! $s['secret'] || ! $ts || ! preg_match( '/^[0-9a-f]{64}$/', $sig ) || abs( time() - $ts ) > 300 ) {
 			return new WP_Error( 'newsroom_unsigned', 'This site isn’t connected to that Newsroom, or the request is too old.', array( 'status' => 401 ) );
 		}
-		$expected = hash_hmac( 'sha256', $ts . '.' . $request->get_body(), $s['secret'] );
+		$expected = hash_hmac( 'sha256', $ts . '.' . $request->get_route() . '.' . $request->get_body(), $s['secret'] );
 		if ( ! hash_equals( $expected, $sig ) ) {
 			return new WP_Error( 'newsroom_bad_signature', 'The request wasn’t signed by the connected Newsroom.', array( 'status' => 401 ) );
 		}
+		$seen = 'newsroom_seen_' . substr( $sig, 0, 40 );
+		if ( get_transient( $seen ) ) {
+			return new WP_Error( 'newsroom_replay', 'That request was already received.', array( 'status' => 401 ) );
+		}
+		set_transient( $seen, 1, 10 * MINUTE_IN_SECONDS );
 		return true;
 	}
 
@@ -506,6 +514,7 @@ final class Newsroom_Connector {
 					'x-newsroom-site'      => $s['site_id'],
 					'x-newsroom-timestamp' => $ts,
 					'x-newsroom-signature' => hash_hmac( 'sha256', $ts . '.' . $body, $s['secret'] ),
+					'x-newsroom-signature-v2' => hash_hmac( 'sha256', $ts . './api/wp/hook.' . $body, $s['secret'] ),
 				),
 			)
 		);
@@ -713,8 +722,9 @@ final class Newsroom_Connector {
 		}
 		$newsroom = preg_replace( '#/newsroom.*$#', '', $newsroom );
 		$nonce    = wp_generate_password( 32, false, false );
+		// the address is only saved once that Newsroom approves the connection (see pair()), so until
+		// then posts and photos keep going only to the Newsroom this site already trusts
 		set_transient( 'newsroom_pair_' . $nonce, $newsroom, 15 * MINUTE_IN_SECONDS );
-		self::update( array( 'newsroom' => $newsroom ) );
 		$url = add_query_arg(
 			array(
 				'site'   => rawurlencode( home_url( '/' ) ),

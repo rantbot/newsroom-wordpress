@@ -10,7 +10,7 @@ A WordPress plugin that lets a publisher run their WordPress site from their New
 
 ## How it connects
 
-Pairing uses a one-time code that expires in 15 minutes. The Newsroom then sends a secret straight to the plugin, and every request after that is signed with it (HMAC-SHA256 of the timestamp and body). Requests older than five minutes are refused, and photos are only downloaded from the connected Newsroom.
+Pairing uses a one-time code that expires in 15 minutes. The Newsroom then sends a secret straight to the plugin, and every request after that is signed with it (HMAC-SHA256 of the timestamp, the route, and the body), so a signed request only works for the action it was signed for. Each signature works once, requests older than five minutes are refused, photos are only downloaded from the connected Newsroom, and updates are only installed from this repo's own releases. A Newsroom only lets each connected site change the articles linked to that site.
 
 The plugin adds these routes under `/wp-json/newsroom/v1/` (also reachable as `?rest_route=`): `pair`, `ping`, `posts`, `unpublish`, `list`, `categories`, and `disconnect`. When a post is saved, trashed, or deleted in WordPress, the plugin tells the Newsroom at `/api/wp/hook`, signed the same way. Saves that come from the Newsroom aren't sent back. Posts are matched to Newsroom articles by the `_newsroom_id` post meta, so sending an article again never makes a duplicate.
 
