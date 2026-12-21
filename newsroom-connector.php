@@ -3,7 +3,7 @@
  * Plugin Name:       Newsroom
  * Plugin URI:        https://github.com/rantbot/newsroom-wordpress
  * Description:       Run this site from your Newsroom. Articles you publish there show up here as posts, with their photo, section, and byline, and posts you write or edit here show up in the Newsroom, so both stay in sync.
- * Version:           1.1.0
+ * Version:           1.1.1
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            High Desert Taste
@@ -17,13 +17,14 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 final class Newsroom_Connector {
 	const OPTION  = 'newsroom_connector';
-	const VERSION = '1.1.0';
+	const VERSION = '1.1.1';
 	// true while a request from the Newsroom is saving a post, so that save isn't sent back to it
 	private static $receiving = false;
 	const NS      = 'newsroom/v1';
 
 	public static function init() {
 		add_action( 'rest_api_init', array( __CLASS__, 'routes' ) );
+		add_filter( 'application_password_is_api_request', array( __CLASS__, 'not_a_login' ) );
 		add_action( 'admin_menu', array( __CLASS__, 'menu' ) );
 		add_action( 'admin_post_newsroom_connect', array( __CLASS__, 'start_connect' ) );
 		add_action( 'admin_post_newsroom_disconnect', array( __CLASS__, 'disconnect' ) );
@@ -52,6 +53,18 @@ final class Newsroom_Connector {
 
 	private static function update( $changes ) {
 		update_option( self::OPTION, array_merge( self::settings(), $changes ), false );
+	}
+
+	// A staging site behind a password prompt gets that login on every request from the Newsroom.
+	// WordPress would otherwise try it as a WordPress application password and refuse the request.
+	// The Newsroom's own routes are checked by their signature instead, so they skip that.
+	public static function not_a_login( $is_api ) {
+		$route = isset( $_GET['rest_route'] ) ? (string) wp_unslash( $_GET['rest_route'] ) : ''; // phpcs:ignore WordPress.Security.NonceVerification
+		$uri   = isset( $_SERVER['REQUEST_URI'] ) ? (string) wp_unslash( $_SERVER['REQUEST_URI'] ) : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput
+		if ( 0 === strpos( $route, '/' . self::NS . '/' ) || false !== strpos( $uri, '/wp-json/' . self::NS . '/' ) ) {
+			return false;
+		}
+		return $is_api;
 	}
 
 	/* ---------- REST routes the Newsroom calls ---------- */
