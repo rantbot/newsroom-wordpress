@@ -3,7 +3,7 @@
  * Plugin Name:       Newsroom
  * Plugin URI:        https://github.com/rantbot/newsroom-wordpress
  * Description:       Run this site from your Newsroom. Articles you publish there show up here as posts, with their photo, section, and byline, and posts you write or edit here show up in the Newsroom, so both stay in sync.
- * Version:           1.3.2
+ * Version:           1.3.3
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            High Desert Taste
@@ -278,6 +278,26 @@ final class Newsroom_Connector {
 				},
 				$html
 			);
+			// **bold** becomes bold
+			$html = preg_replace( '/\*\*(.+?)\*\*/s', '<strong>$1</strong>', $html );
+			if ( preg_match( '/^[-*]\s+/', $html ) ) {
+				// lines starting with "- " become a list; a line that doesn't start one continues the item above
+				$items = array();
+				foreach ( preg_split( '/\n/', $html ) as $line ) {
+					$line = trim( $line );
+					if ( '' === $line ) {
+						continue;
+					}
+					if ( preg_match( '/^[-*]\s+(.*)$/', $line, $lm ) || ! $items ) {
+						$items[] = $lm[1] ?? $line;
+					} else {
+						$items[ count( $items ) - 1 ] .= '<br>' . $line;
+					}
+				}
+				$li    = implode( '', array_map( function ( $t ) { return "<!-- wp:list-item -->\n<li>" . $t . "</li>\n<!-- /wp:list-item -->"; }, $items ) );
+				$out[] = wp_kses_post( "<!-- wp:list -->\n<ul class=\"wp-block-list\">" . $li . "</ul>\n<!-- /wp:list -->" );
+				continue;
+			}
 			if ( preg_match( '/^#{2,3}\s+(.*)$/', $html, $m ) ) {
 				$out[] = wp_kses_post( "<!-- wp:heading -->\n<h2 class=\"wp-block-heading\">" . $m[1] . "</h2>\n<!-- /wp:heading -->" );
 			} elseif ( preg_match( '/^&gt;\s*(.*)$/s', $html, $m ) ) {
