@@ -3,7 +3,7 @@
  * Plugin Name:       Newsroom
  * Plugin URI:        https://github.com/rantbot/newsroom-wordpress
  * Description:       Run this site from your Newsroom. Articles you publish there show up here as posts, with their photo, section, and byline, and posts you write or edit here show up in the Newsroom, so both stay in sync.
- * Version:           1.1.1
+ * Version:           1.2.0
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            High Desert Taste
@@ -75,6 +75,7 @@ final class Newsroom_Connector {
 		register_rest_route( self::NS, '/posts', array( 'methods' => 'POST', 'callback' => array( __CLASS__, 'upsert' ), 'permission_callback' => array( __CLASS__, 'signed' ) ) );
 		register_rest_route( self::NS, '/unpublish', array( 'methods' => 'POST', 'callback' => array( __CLASS__, 'unpublish' ), 'permission_callback' => array( __CLASS__, 'signed' ) ) );
 		register_rest_route( self::NS, '/list', array( 'methods' => 'POST', 'callback' => array( __CLASS__, 'list_posts' ), 'permission_callback' => array( __CLASS__, 'signed' ) ) );
+		register_rest_route( self::NS, '/authors', array( 'methods' => 'POST', 'callback' => array( __CLASS__, 'authors' ), 'permission_callback' => array( __CLASS__, 'signed' ) ) );
 		register_rest_route( self::NS, '/categories', array( 'methods' => 'POST', 'callback' => array( __CLASS__, 'categories' ), 'permission_callback' => array( __CLASS__, 'signed' ) ) );
 		register_rest_route( self::NS, '/disconnect', array( 'methods' => 'POST', 'callback' => array( __CLASS__, 'remote_disconnect' ), 'permission_callback' => array( __CLASS__, 'signed' ) ) );
 	}
@@ -272,6 +273,7 @@ final class Newsroom_Connector {
 			'categories'   => wp_get_post_categories( $post->ID, array( 'fields' => 'names' ) ),
 			'tags'         => wp_get_post_tags( $post->ID, array( 'fields' => 'names' ) ),
 			'author'       => get_the_author_meta( 'display_name', $post->post_author ),
+			'author_id'    => (int) $post->post_author,
 			'byline'       => (string) get_post_meta( $post->ID, '_newsroom_byline', true ),
 			'url'          => get_permalink( $post ),
 			'image'        => $thumb ? array(
@@ -297,6 +299,27 @@ final class Newsroom_Connector {
 			)
 		);
 		return array( 'posts' => array_map( array( __CLASS__, 'export' ), $posts ) );
+	}
+
+	// Everyone with a published post, for the Newsroom's authors. The avatar is only sent when the
+	// person has a real one, not WordPress's generated placeholder.
+	public static function authors() {
+		$out = array();
+		foreach ( get_users( array( 'has_published_posts' => array( 'post' ), 'number' => 100 ) ) as $u ) {
+			$avatar = get_avatar_url( $u->ID, array( 'size' => 512, 'default' => '404' ) );
+			if ( $avatar && false !== strpos( $avatar, 'gravatar.com' ) ) {
+				$check  = wp_remote_head( $avatar, array( 'timeout' => 3 ) );
+				$avatar = ( ! is_wp_error( $check ) && 200 === wp_remote_retrieve_response_code( $check ) ) ? $avatar : '';
+			}
+			$out[] = array(
+				'id'     => (int) $u->ID,
+				'name'   => html_entity_decode( $u->display_name, ENT_QUOTES, 'UTF-8' ),
+				'bio'    => wp_strip_all_tags( (string) get_the_author_meta( 'description', $u->ID ) ),
+				'avatar' => (string) $avatar,
+				'url'    => get_author_posts_url( $u->ID ),
+			);
+		}
+		return array( 'authors' => $out );
 	}
 
 	public static function categories() {
@@ -407,7 +430,9 @@ final class Newsroom_Connector {
 		$status  = in_array( $a['status'] ?? '', array( 'publish', 'draft', 'future' ), true ) ? $a['status'] : 'draft';
 		$when    = ! empty( $a['publishedAt'] ) ? (int) ( $a['publishedAt'] / 1000 ) : time();
 		$post_id = ! empty( $a['post_id'] ) && 'post' === get_post_type( (int) $a['post_id'] ) ? (int) $a['post_id'] : self::find( $id );
-		$author  = (int) $s['author'] ? (int) $s['author'] : ( $post_id ? (int) get_post_field( 'post_author', $post_id ) : 0 );
+		// an author the Newsroom matched to one of this site's accounts writes the post
+		$writer  = ! empty( $a['author_wp_id'] ) && get_userdata( (int) $a['author_wp_id'] ) ? (int) $a['author_wp_id'] : 0;
+		$author  = $writer ? $writer : ( (int) $s['author'] ? (int) $s['author'] : ( $post_id ? (int) get_post_field( 'post_author', $post_id ) : 0 ) );
 		if ( ! $author ) {
 			$admins = get_users( array( 'role' => 'administrator', 'number' => 1, 'fields' => 'ID' ) );
 			$author = $admins ? (int) $admins[0] : 1;
@@ -427,9 +452,11 @@ final class Newsroom_Connector {
 		if ( ! $post_id && ! empty( $a['slug'] ) ) {
 			$post['post_name'] = sanitize_title( (string) $a['slug'] );
 		}
-		if ( $post_id ) {
-			// the person who owns a post in WordPress stays its owner
+		if ( $post_id && ! $writer ) {
+			// the person who owns a post in WordPress stays its owner, unless the Newsroom names one
 			unset( $post['post_author'] );
+		}
+		if ( $post_id ) {
 			$post['ID'] = $post_id;
 		}
 		// the Newsroom's own text is already escaped above, and kept blocks (embeds, galleries) are
@@ -444,7 +471,8 @@ final class Newsroom_Connector {
 		}
 		$post_id = (int) $result;
 		update_post_meta( $post_id, '_newsroom_id', $id );
-		update_post_meta( $post_id, '_newsroom_byline', sanitize_text_field( (string) ( $a['byline'] ?? '' ) ) );
+		// a real author shows under their own WordPress name, so no separate byline is kept
+		update_post_meta( $post_id, '_newsroom_byline', $writer ? '' : sanitize_text_field( (string) ( $a['byline'] ?? '' ) ) );
 		if ( empty( $a['image']['keep'] ) ) {
 			self::image( $post_id, $a['image'] ?? array() );
 		}

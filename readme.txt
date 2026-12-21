@@ -4,7 +4,7 @@ Tags: newsroom, publishing, ai, local news
 Requires at least: 6.0
 Tested up to: 6.9
 Requires PHP: 7.4
-Stable tag: 1.1.1
+Stable tag: 1.2.0
 License: GPLv2 or later
 
 Run your WordPress site from your Newsroom.
