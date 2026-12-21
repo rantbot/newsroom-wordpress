@@ -16,7 +16,7 @@ The plugin adds these routes under `/wp-json/newsroom/v1/` (also reachable as `?
 
 ## Releasing a new version
 
-Change the `Version:` line at the top of `newsroom-connector.php` and the `Stable tag:` in `readme.txt`, then push. GitHub builds `newsroom-connector.zip` and publishes it as a new release. Newsrooms link to the latest release, so everyone gets the new version from then on.
+Change the `Version:` line at the top of `newsroom-connector.php` and the `Stable tag:` in `readme.txt`, then push. Sites running 1.3.0 or newer check this repo's latest release every six hours and install it on their own (sites that block outgoing requests, like most staging sites, still need a manual upload). GitHub builds `newsroom-connector.zip` and publishes it as a new release. Newsrooms link to the latest release, so everyone gets the new version from then on.
 
 ## License
 

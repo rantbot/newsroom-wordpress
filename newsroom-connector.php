@@ -17,7 +17,6 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 final class Newsroom_Connector {
 	const OPTION  = 'newsroom_connector';
-	const VERSION = '1.1.1';
 	// true while a request from the Newsroom is saving a post, so that save isn't sent back to it
 	private static $receiving = false;
 	const NS      = 'newsroom/v1';
@@ -35,6 +34,70 @@ final class Newsroom_Connector {
 		add_action( 'save_post_post', array( __CLASS__, 'changed' ), 20, 2 );
 		add_action( 'wp_trash_post', array( __CLASS__, 'trashed' ) );
 		add_action( 'before_delete_post', array( __CLASS__, 'trashed' ) );
+		// updates come from the plugin's GitHub releases and install on their own
+		add_filter( 'pre_set_site_transient_update_plugins', array( __CLASS__, 'check_update' ) );
+		add_filter( 'plugins_api', array( __CLASS__, 'update_info' ), 10, 3 );
+		add_filter( 'auto_update_plugin', array( __CLASS__, 'auto_update' ), 10, 2 );
+	}
+
+	const REPO = 'rantbot/newsroom-wordpress';
+
+	private static function version() {
+		$d = get_file_data( __FILE__, array( 'v' => 'Version' ) );
+		return (string) $d['v'];
+	}
+
+	// The newest release on GitHub, checked at most every six hours.
+	private static function latest() {
+		$cached = get_site_transient( 'newsroom_latest_release' );
+		if ( is_array( $cached ) ) {
+			return $cached;
+		}
+		$r    = wp_remote_get( 'https://api.github.com/repos/' . self::REPO . '/releases/latest', array( 'timeout' => 8, 'headers' => array( 'Accept' => 'application/vnd.github+json' ) ) );
+		$out  = array();
+		$body = is_wp_error( $r ) || 200 !== wp_remote_retrieve_response_code( $r ) ? null : json_decode( wp_remote_retrieve_body( $r ), true );
+		if ( is_array( $body ) && ! empty( $body['tag_name'] ) ) {
+			foreach ( (array) ( $body['assets'] ?? array() ) as $a ) {
+				if ( 'newsroom-connector.zip' === ( $a['name'] ?? '' ) ) {
+					$out = array( 'version' => ltrim( (string) $body['tag_name'], 'v' ), 'package' => (string) $a['browser_download_url'], 'url' => (string) ( $body['html_url'] ?? '' ), 'notes' => (string) ( $body['body'] ?? '' ) );
+				}
+			}
+		}
+		set_site_transient( 'newsroom_latest_release', $out, $out ? 6 * HOUR_IN_SECONDS : HOUR_IN_SECONDS );
+		return $out;
+	}
+
+	public static function check_update( $transient ) {
+		if ( ! is_object( $transient ) ) {
+			return $transient;
+		}
+		$rel  = self::latest();
+		$file = plugin_basename( __FILE__ );
+		if ( $rel && version_compare( $rel['version'], self::version(), '>' ) ) {
+			$transient->response[ $file ] = (object) array( 'slug' => 'newsroom-connector', 'plugin' => $file, 'new_version' => $rel['version'], 'package' => $rel['package'], 'url' => $rel['url'] );
+		} elseif ( isset( $transient->no_update ) ) {
+			$transient->no_update[ $file ] = (object) array( 'slug' => 'newsroom-connector', 'plugin' => $file, 'new_version' => self::version(), 'url' => 'https://github.com/' . self::REPO );
+		}
+		return $transient;
+	}
+
+	public static function update_info( $result, $action, $args ) {
+		if ( 'plugin_information' !== $action || 'newsroom-connector' !== ( $args->slug ?? '' ) ) {
+			return $result;
+		}
+		$rel = self::latest();
+		return (object) array(
+			'name'          => 'Newsroom',
+			'slug'          => 'newsroom-connector',
+			'version'       => $rel['version'] ?? self::version(),
+			'download_link' => $rel['package'] ?? '',
+			'homepage'      => 'https://github.com/' . self::REPO,
+			'sections'      => array( 'description' => 'Run this site from your Newsroom.', 'changelog' => esc_html( $rel['notes'] ?? '' ) ),
+		);
+	}
+
+	public static function auto_update( $update, $item ) {
+		return isset( $item->plugin ) && plugin_basename( __FILE__ ) === $item->plugin ? true : $update;
 	}
 
 	public static function settings() {
@@ -124,7 +187,7 @@ final class Newsroom_Connector {
 			'name'      => get_bloginfo( 'name' ),
 			'url'       => home_url( '/' ),
 			'wordpress' => get_bloginfo( 'version' ),
-			'plugin'    => self::VERSION,
+			'plugin'    => self::version(),
 		);
 	}
 

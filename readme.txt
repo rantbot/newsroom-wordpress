@@ -13,6 +13,10 @@ Run your WordPress site from your Newsroom.
 
 Articles you publish in your Newsroom show up on this site as posts, with their photo, section (as a category), summary (as the excerpt), and byline. Edit an article in the Newsroom and the post updates. Take it down and the post goes back to a draft. Posts written or edited in WordPress show up in the Newsroom too. Photos, embeds, galleries, and other blocks the Newsroom can't edit are kept exactly as they are.
 
+== Updates ==
+
+New versions install on their own from the plugin's GitHub releases.
+
 == Installation ==
 
 1. In WordPress, go to Plugins, Add New, Upload Plugin, and choose the zip.
