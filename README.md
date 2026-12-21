@@ -1,0 +1,23 @@
+# Newsroom for WordPress
+
+A WordPress plugin that lets a publisher post to their WordPress site from their Newsroom. Articles published in the Newsroom show up as posts with their photo, section (as a category), summary (as the excerpt), and byline. Edits update the same post, and taking an article down turns the post back into a draft.
+
+## Install
+
+1. Download `newsroom-connector.zip` from the [latest release](https://github.com/rantbot/newsroom-wordpress/releases/latest).
+2. In WordPress, go to Plugins, Add New, Upload Plugin, choose the zip, and activate it.
+3. Go to Settings, Newsroom, paste your Newsroom's address, and click Connect. Sign in to your Newsroom and choose Allow.
+
+## How it connects
+
+Pairing uses a one-time code that expires in 15 minutes. The Newsroom then sends a secret straight to the plugin, and every request after that is signed with it (HMAC-SHA256 of the timestamp and body). Requests older than five minutes are refused, and photos are only downloaded from the connected Newsroom.
+
+The plugin adds these routes under `/wp-json/newsroom/v1/` (also reachable as `?rest_route=`): `pair`, `ping`, `posts`, `unpublish`, and `disconnect`. Posts are matched to Newsroom articles by the `_newsroom_id` post meta, so sending an article again never makes a duplicate.
+
+## Releasing a new version
+
+Change the `Version:` line at the top of `newsroom-connector.php` and the `Stable tag:` in `readme.txt`, then push. GitHub builds `newsroom-connector.zip` and publishes it as a new release. Newsrooms link to the latest release, so everyone gets the new version from then on.
+
+## License
+
+GPL-2.0-or-later, as WordPress requires for plugins.
