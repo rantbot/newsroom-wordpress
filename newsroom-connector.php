@@ -3,7 +3,7 @@
  * Plugin Name:       Newsroom
  * Plugin URI:        https://github.com/rantbot/newsroom-wordpress
  * Description:       Run this site from your Newsroom. Articles you publish there show up here as posts, with their photo, section, and byline, and posts you write or edit here show up in the Newsroom, so both stay in sync.
- * Version:           1.4.1
+ * Version:           1.4.2
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            High Desert Taste
@@ -39,6 +39,75 @@ final class Newsroom_Connector {
 		add_filter( 'plugins_api', array( __CLASS__, 'update_info' ), 10, 3 );
 		add_filter( 'auto_update_plugin', array( __CLASS__, 'auto_update' ), 10, 2 );
 		add_action( 'wp', array( __CLASS__, 'quiet_audio' ) );
+		// a way back to the Newsroom from anywhere in WordPress
+		add_action( 'admin_bar_menu', array( __CLASS__, 'admin_bar' ), 35 );
+		add_action( 'admin_menu', array( __CLASS__, 'open_menu' ) );
+		add_action( 'admin_init', array( __CLASS__, 'open_newsroom' ) );
+		add_filter( 'post_row_actions', array( __CLASS__, 'row_action' ), 10, 2 );
+	}
+
+	// The connected Newsroom's address, or nothing when this site isn't connected.
+	private static function newsroom_url( $path = '' ) {
+		$s = self::settings();
+		if ( ! $s['secret'] || ! preg_match( '#^https://[^/]+$#', (string) $s['newsroom'] ) ) {
+			return '';
+		}
+		return $s['newsroom'] . '/newsroom/' . ltrim( $path, '/' );
+	}
+
+	// The Newsroom article a post is linked to, for "Edit in Newsroom". Only posts of the types the
+	// Newsroom keeps get one.
+	private static function article_url( $post_id ) {
+		$id = sanitize_key( (string) get_post_meta( (int) $post_id, '_newsroom_id', true ) );
+		if ( $id ) {
+			return self::newsroom_url( 'article/' . rawurlencode( $id ) );
+		}
+		// a post written here: the Newsroom finds the article it became, if it keeps posts like this
+		$kept = (array) self::settings()['kept'];
+		if ( $kept && ! has_category( $kept, (int) $post_id ) ) {
+			return '';
+		}
+		$url = self::newsroom_url( 'from-wordpress/' . (int) $post_id );
+		return $url ? add_query_arg( 'site', rawurlencode( (string) wp_parse_url( home_url(), PHP_URL_HOST ) ), $url ) : '';
+	}
+
+	public static function admin_bar( $bar ) {
+		$url = self::newsroom_url();
+		if ( ! $url || ! current_user_can( 'edit_posts' ) ) {
+			return;
+		}
+		$bar->add_node( array( 'id' => 'newsroom', 'title' => '<span class="ab-icon dashicons dashicons-welcome-write-blog" style="margin-top:2px"></span><span class="ab-label">Newsroom</span>', 'href' => esc_url( $url ), 'meta' => array( 'title' => 'Open the Newsroom' ) ) );
+		$post_id = is_admin() ? ( isset( $_GET['post'] ) ? (int) $_GET['post'] : 0 ) : ( is_singular() ? get_queried_object_id() : 0 ); // phpcs:ignore WordPress.Security.NonceVerification
+		$edit    = $post_id && in_array( get_post_type( $post_id ), self::types(), true ) && current_user_can( 'edit_post', $post_id ) ? self::article_url( $post_id ) : '';
+		if ( $edit ) {
+			$bar->add_node( array( 'id' => 'newsroom-edit', 'parent' => 'newsroom', 'title' => 'Edit this in the Newsroom', 'href' => esc_url( $edit ) ) );
+		}
+	}
+
+	public static function open_menu() {
+		if ( self::newsroom_url() ) {
+			add_menu_page( 'Newsroom', 'Newsroom', 'edit_posts', 'newsroom-open', '__return_null', 'dashicons-welcome-write-blog', 3 );
+		}
+	}
+
+	// The left menu's Newsroom item goes straight there.
+	public static function open_newsroom() {
+		if ( 'newsroom-open' !== ( $_GET['page'] ?? '' ) || ! current_user_can( 'edit_posts' ) ) { // phpcs:ignore WordPress.Security.NonceVerification
+			return;
+		}
+		$url = self::newsroom_url();
+		if ( $url ) {
+			wp_redirect( $url ); // phpcs:ignore WordPress.Security.SafeRedirect -- the connected Newsroom
+			exit;
+		}
+	}
+
+	public static function row_action( $actions, $post ) {
+		$url = in_array( $post->post_type, self::types(), true ) && current_user_can( 'edit_post', $post->ID ) ? self::article_url( $post->ID ) : '';
+		if ( $url ) {
+			$actions['newsroom'] = '<a href="' . esc_url( $url ) . '">Edit in Newsroom</a>';
+		}
+		return $actions;
 	}
 
 	// Leaves out "listen to this article" players on posts in the chosen categories (Obituaries, say).
@@ -150,6 +219,7 @@ final class Newsroom_Connector {
 				'author'    => 0,
 				'last'      => 0,
 				'no_audio'  => '',
+				'kept'      => array(),
 			)
 		);
 	}
@@ -447,6 +517,8 @@ final class Newsroom_Connector {
 				$cats[] = (int) $cat->term_id;
 			}
 		}
+		// remembered so "Edit in Newsroom" only shows on posts the Newsroom keeps
+		self::update( array( 'kept' => array_values( array_map( 'sanitize_text_field', array_slice( (array) $request->get_param( 'categories' ), 0, 40 ) ) ) ) );
 		// custom post types a Newsroom post type matches, as well as ordinary posts
 		$types = array( 'post' );
 		foreach ( (array) $request->get_param( 'post_types' ) as $name ) {
