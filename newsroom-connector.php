@@ -3,7 +3,7 @@
  * Plugin Name:       Newsroom
  * Plugin URI:        https://github.com/rantbot/newsroom-wordpress
  * Description:       Run this site from your Newsroom. Articles you publish there show up here as posts, with their photo, section, and byline, and posts you write or edit here show up in the Newsroom, so both stay in sync.
- * Version:           1.2.2
+ * Version:           1.2.3
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            High Desert Taste
@@ -392,12 +392,12 @@ final class Newsroom_Connector {
 		if ( ! $url ) {
 			delete_post_thumbnail( $post_id );
 			delete_post_meta( $post_id, '_newsroom_image_src' );
-			return;
+			return 'none';
 		}
 		$s = self::settings();
 		// only photos from the connected Newsroom
 		if ( 0 !== strpos( $url, $s['newsroom'] . '/' ) ) {
-			return;
+			return 'not from the connected Newsroom (' . $s['newsroom'] . ')';
 		}
 		$caption = trim( (string) ( isset( $img['credit'] ) ? $img['credit'] : '' ) );
 		if ( ! empty( $img['ai'] ) ) {
@@ -411,7 +411,7 @@ final class Newsroom_Connector {
 			require_once ABSPATH . 'wp-admin/includes/image.php';
 			$tmp = download_url( $url, 30 );
 			if ( is_wp_error( $tmp ) ) {
-				return;
+				return 'download failed: ' . $tmp->get_error_message();
 			}
 			$name = basename( wp_parse_url( $url, PHP_URL_PATH ) );
 			if ( ! preg_match( '/\.(jpe?g|png|webp|gif)$/i', $name ) ) {
@@ -420,13 +420,14 @@ final class Newsroom_Connector {
 			$att = media_handle_sideload( array( 'name' => $name, 'tmp_name' => $tmp ), $post_id, $alt );
 			if ( is_wp_error( $att ) ) {
 				@unlink( $tmp ); // phpcs:ignore
-				return;
+				return 'save failed: ' . $att->get_error_message();
 			}
 			set_post_thumbnail( $post_id, $att );
 			update_post_meta( $post_id, '_newsroom_image_src', $url );
 		}
 		update_post_meta( $att, '_wp_attachment_image_alt', $alt );
 		wp_update_post( array( 'ID' => $att, 'post_excerpt' => sanitize_text_field( $caption ) ) );
+		return 'ok';
 	}
 
 	public static function upsert( WP_REST_Request $request ) {
@@ -482,9 +483,7 @@ final class Newsroom_Connector {
 		update_post_meta( $post_id, '_newsroom_id', $id );
 		// a real author shows under their own WordPress name, so no separate byline is kept
 		update_post_meta( $post_id, '_newsroom_byline', $writer ? '' : sanitize_text_field( (string) ( $a['byline'] ?? '' ) ) );
-		if ( empty( $a['image']['keep'] ) ) {
-			self::image( $post_id, $a['image'] ?? array() );
-		}
+		$photo = empty( $a['image']['keep'] ) ? self::image( $post_id, $a['image'] ?? array() ) : 'kept';
 		self::update( array( 'last' => time() ) );
 		return array(
 			'ok'      => true,
@@ -492,6 +491,7 @@ final class Newsroom_Connector {
 			'status'  => get_post_status( $post_id ),
 			'url'     => get_permalink( $post_id ),
 			'edit'    => get_edit_post_link( $post_id, 'raw' ),
+			'photo'   => $photo,
 		);
 	}
 
