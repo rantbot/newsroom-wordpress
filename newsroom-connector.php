@@ -3,7 +3,7 @@
  * Plugin Name:       Newsroom
  * Plugin URI:        https://github.com/rantbot/newsroom-wordpress
  * Description:       Run this site from your Newsroom. Articles you publish there show up here as posts, with their photo, section, and byline, and posts you write or edit here show up in the Newsroom, so both stay in sync.
- * Version:           1.2.3
+ * Version:           1.3.0
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            High Desert Taste
@@ -409,9 +409,23 @@ final class Newsroom_Connector {
 			require_once ABSPATH . 'wp-admin/includes/media.php';
 			require_once ABSPATH . 'wp-admin/includes/file.php';
 			require_once ABSPATH . 'wp-admin/includes/image.php';
-			$tmp = download_url( $url, 30 );
-			if ( is_wp_error( $tmp ) ) {
-				return 'download failed: ' . $tmp->get_error_message();
+			// the Newsroom sends the photo itself, so sites that can't download from outside still get it
+			$tmp = '';
+			if ( ! empty( $img['data'] ) && is_string( $img['data'] ) && strlen( $img['data'] ) < 6 * 1024 * 1024 ) {
+				$bytes = base64_decode( $img['data'], true );
+				$info  = $bytes ? @getimagesizefromstring( $bytes ) : false; // phpcs:ignore
+				if ( $info && in_array( $info['mime'], array( 'image/jpeg', 'image/png', 'image/webp', 'image/gif' ), true ) ) {
+					$tmp = wp_tempnam( 'newsroom-photo' );
+					if ( ! $tmp || false === file_put_contents( $tmp, $bytes ) ) { // phpcs:ignore
+						$tmp = '';
+					}
+				}
+			}
+			if ( ! $tmp ) {
+				$tmp = download_url( $url, 30 );
+				if ( is_wp_error( $tmp ) ) {
+					return 'download failed: ' . $tmp->get_error_message();
+				}
 			}
 			$name = basename( wp_parse_url( $url, PHP_URL_PATH ) );
 			if ( ! preg_match( '/\.(jpe?g|png|webp|gif)$/i', $name ) ) {
