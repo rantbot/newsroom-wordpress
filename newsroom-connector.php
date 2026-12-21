@@ -3,7 +3,7 @@
  * Plugin Name:       Newsroom
  * Plugin URI:        https://github.com/rantbot/newsroom-wordpress
  * Description:       Run this site from your Newsroom. Articles you publish there show up here as posts, with their photo, section, and byline, and posts you write or edit here show up in the Newsroom, so both stay in sync.
- * Version:           1.3.3
+ * Version:           1.4.0
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            High Desert Taste
@@ -31,7 +31,7 @@ final class Newsroom_Connector {
 		add_filter( 'the_author', array( __CLASS__, 'byline' ) );
 		add_filter( 'get_the_author_display_name', array( __CLASS__, 'byline' ) );
 		add_filter( 'plugin_action_links_' . plugin_basename( __FILE__ ), array( __CLASS__, 'action_link' ) );
-		add_action( 'save_post_post', array( __CLASS__, 'changed' ), 20, 2 );
+		add_action( 'save_post', array( __CLASS__, 'changed' ), 20, 2 );
 		add_action( 'wp_trash_post', array( __CLASS__, 'trashed' ) );
 		add_action( 'before_delete_post', array( __CLASS__, 'trashed' ) );
 		// updates come from the plugin's GitHub releases and install on their own
@@ -179,6 +179,7 @@ final class Newsroom_Connector {
 		register_rest_route( self::NS, '/list', array( 'methods' => 'POST', 'callback' => array( __CLASS__, 'list_posts' ), 'permission_callback' => array( __CLASS__, 'signed' ) ) );
 		register_rest_route( self::NS, '/authors', array( 'methods' => 'POST', 'callback' => array( __CLASS__, 'authors' ), 'permission_callback' => array( __CLASS__, 'signed' ) ) );
 		register_rest_route( self::NS, '/categories', array( 'methods' => 'POST', 'callback' => array( __CLASS__, 'categories' ), 'permission_callback' => array( __CLASS__, 'signed' ) ) );
+		register_rest_route( self::NS, '/post-types', array( 'methods' => 'POST', 'callback' => array( __CLASS__, 'post_types' ), 'permission_callback' => array( __CLASS__, 'signed' ) ) );
 		register_rest_route( self::NS, '/disconnect', array( 'methods' => 'POST', 'callback' => array( __CLASS__, 'remote_disconnect' ), 'permission_callback' => array( __CLASS__, 'signed' ) ) );
 	}
 
@@ -239,10 +240,30 @@ final class Newsroom_Connector {
 		return array( 'ok' => true );
 	}
 
+	// Posts, plus any public custom post types this site has (a Newsroom post type can match one).
+	private static function types() {
+		$types = array( 'post' );
+		foreach ( get_post_types( array( 'public' => true, '_builtin' => false ), 'objects' ) as $t ) {
+			if ( post_type_supports( $t->name, 'title' ) && post_type_supports( $t->name, 'editor' ) ) {
+				$types[] = $t->name;
+			}
+		}
+		return $types;
+	}
+
+	public static function post_types() {
+		$out = array();
+		foreach ( self::types() as $name ) {
+			$o     = get_post_type_object( $name );
+			$out[] = array( 'name' => $name, 'label' => $o ? $o->labels->name : $name );
+		}
+		return array( 'post_types' => $out );
+	}
+
 	private static function find( $newsroom_id ) {
 		$q = get_posts(
 			array(
-				'post_type'      => 'post',
+				'post_type'      => self::types(),
 				'post_status'    => 'any',
 				'meta_key'       => '_newsroom_id',
 				'meta_value'     => $newsroom_id,
@@ -392,6 +413,7 @@ final class Newsroom_Connector {
 			'date_gmt'     => $date,
 			'modified_gmt' => $post->post_modified_gmt,
 			'slug'         => $post->post_name,
+			'post_type'    => $post->post_type,
 			'categories'   => wp_get_post_categories( $post->ID, array( 'fields' => 'names' ) ),
 			'tags'         => wp_get_post_tags( $post->ID, array( 'fields' => 'names' ) ),
 			'author'       => get_the_author_meta( 'display_name', $post->post_author ),
@@ -417,10 +439,17 @@ final class Newsroom_Connector {
 				$cats[] = (int) $cat->term_id;
 			}
 		}
+		// custom post types a Newsroom post type matches, as well as ordinary posts
+		$types = array( 'post' );
+		foreach ( (array) $request->get_param( 'post_types' ) as $name ) {
+			if ( in_array( (string) $name, self::types(), true ) ) {
+				$types[] = (string) $name;
+			}
+		}
 		$posts = get_posts(
 			array(
 				'category__in'   => $cats,
-				'post_type'      => 'post',
+				'post_type'      => array_values( array_unique( $types ) ),
 				'post_status'    => array( 'publish', 'draft', 'pending', 'future' ),
 				'posts_per_page' => min( 100, max( 1, (int) $request->get_param( 'limit' ) ?: 50 ) ),
 				'paged'          => max( 1, (int) $request->get_param( 'page' ) ),
@@ -483,7 +512,7 @@ final class Newsroom_Connector {
 	}
 
 	public static function changed( $post_id, $post ) {
-		if ( self::$receiving || wp_is_post_revision( $post_id ) || wp_is_post_autosave( $post_id ) || in_array( $post->post_status, array( 'auto-draft', 'inherit', 'trash' ), true ) ) {
+		if ( self::$receiving || ! in_array( $post->post_type, self::types(), true ) || wp_is_post_revision( $post_id ) || wp_is_post_autosave( $post_id ) || in_array( $post->post_status, array( 'auto-draft', 'inherit', 'trash' ), true ) ) {
 			return;
 		}
 		self::notify( array( 'post' => self::export( $post ) ) );
@@ -491,7 +520,7 @@ final class Newsroom_Connector {
 
 	public static function trashed( $post_id ) {
 		$post = get_post( $post_id );
-		if ( self::$receiving || ! $post || 'post' !== $post->post_type ) {
+		if ( self::$receiving || ! $post || ! in_array( $post->post_type, self::types(), true ) ) {
 			return;
 		}
 		self::notify( array( 'deleted' => true, 'post_id' => (int) $post_id, 'newsroom_id' => (string) get_post_meta( $post_id, '_newsroom_id', true ) ) );
@@ -575,7 +604,8 @@ final class Newsroom_Connector {
 		$s       = self::settings();
 		$status  = in_array( $a['status'] ?? '', array( 'publish', 'draft', 'future' ), true ) ? $a['status'] : 'draft';
 		$when    = ! empty( $a['publishedAt'] ) ? (int) ( $a['publishedAt'] / 1000 ) : time();
-		$post_id = ! empty( $a['post_id'] ) && 'post' === get_post_type( (int) $a['post_id'] ) ? (int) $a['post_id'] : self::find( $id );
+		$type    = ! empty( $a['post_type'] ) && in_array( (string) $a['post_type'], self::types(), true ) ? (string) $a['post_type'] : 'post';
+		$post_id = ! empty( $a['post_id'] ) && in_array( get_post_type( (int) $a['post_id'] ), self::types(), true ) ? (int) $a['post_id'] : self::find( $id );
 		// an author the Newsroom matched to one of this site's accounts writes the post
 		$writer  = ! empty( $a['author_wp_id'] ) && get_userdata( (int) $a['author_wp_id'] ) ? (int) $a['author_wp_id'] : 0;
 		$author  = $writer ? $writer : ( (int) $s['author'] ? (int) $s['author'] : ( $post_id ? (int) get_post_field( 'post_author', $post_id ) : 0 ) );
@@ -584,7 +614,7 @@ final class Newsroom_Connector {
 			$author = $admins ? (int) $admins[0] : 1;
 		}
 		$post = array(
-			'post_type'     => 'post',
+			'post_type'     => $type,
 			'post_title'    => sanitize_text_field( (string) $a['headline'] ),
 			'post_excerpt'  => sanitize_textarea_field( (string) ( $a['dek'] ?? '' ) ),
 			'post_content'  => self::content( $a['body'] ?? array(), $post_id ),
@@ -635,7 +665,7 @@ final class Newsroom_Connector {
 		$id      = sanitize_key( (string) $request->get_param( 'id' ) );
 		$post_id = $id ? self::find( $id ) : 0;
 		if ( ! $post_id && $request->get_param( 'post_id' ) ) {
-			$post_id = 'post' === get_post_type( (int) $request->get_param( 'post_id' ) ) ? (int) $request->get_param( 'post_id' ) : 0;
+			$post_id = in_array( get_post_type( (int) $request->get_param( 'post_id' ) ), self::types(), true ) ? (int) $request->get_param( 'post_id' ) : 0;
 		}
 		if ( $post_id ) {
 			self::$receiving = true;
