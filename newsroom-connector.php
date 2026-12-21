@@ -3,7 +3,7 @@
  * Plugin Name:       Newsroom
  * Plugin URI:        https://github.com/rantbot/newsroom-wordpress
  * Description:       Run this site from your Newsroom. Articles you publish there show up here as posts, with their photo, section, and byline, and posts you write or edit here show up in the Newsroom, so both stay in sync.
- * Version:           1.4.2
+ * Version:           1.4.3
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            High Desert Taste
@@ -43,6 +43,7 @@ final class Newsroom_Connector {
 		add_action( 'admin_bar_menu', array( __CLASS__, 'admin_bar' ), 35 );
 		add_action( 'admin_menu', array( __CLASS__, 'open_menu' ) );
 		add_action( 'admin_init', array( __CLASS__, 'open_newsroom' ) );
+		add_action( 'admin_footer', array( __CLASS__, 'menu_new_tab' ) );
 		add_filter( 'post_row_actions', array( __CLASS__, 'row_action' ), 10, 2 );
 	}
 
@@ -76,11 +77,11 @@ final class Newsroom_Connector {
 		if ( ! $url || ! current_user_can( 'edit_posts' ) ) {
 			return;
 		}
-		$bar->add_node( array( 'id' => 'newsroom', 'title' => '<span class="ab-icon dashicons dashicons-welcome-write-blog" style="margin-top:2px"></span><span class="ab-label">Newsroom</span>', 'href' => esc_url( $url ), 'meta' => array( 'title' => 'Open the Newsroom' ) ) );
+		$bar->add_node( array( 'id' => 'newsroom', 'title' => '<span class="ab-icon dashicons dashicons-welcome-write-blog" style="margin-top:2px"></span><span class="ab-label">Newsroom</span>', 'href' => esc_url( $url ), 'meta' => array( 'title' => 'Open the Newsroom', 'target' => '_blank', 'rel' => 'noopener' ) ) );
 		$post_id = is_admin() ? ( isset( $_GET['post'] ) ? (int) $_GET['post'] : 0 ) : ( is_singular() ? get_queried_object_id() : 0 ); // phpcs:ignore WordPress.Security.NonceVerification
 		$edit    = $post_id && in_array( get_post_type( $post_id ), self::types(), true ) && current_user_can( 'edit_post', $post_id ) ? self::article_url( $post_id ) : '';
 		if ( $edit ) {
-			$bar->add_node( array( 'id' => 'newsroom-edit', 'parent' => 'newsroom', 'title' => 'Edit this in the Newsroom', 'href' => esc_url( $edit ) ) );
+			$bar->add_node( array( 'id' => 'newsroom-edit', 'parent' => 'newsroom', 'title' => 'Edit this in the Newsroom', 'href' => esc_url( $edit ), 'meta' => array( 'target' => '_blank', 'rel' => 'noopener' ) ) );
 		}
 	}
 
@@ -90,7 +91,16 @@ final class Newsroom_Connector {
 		}
 	}
 
-	// The left menu's Newsroom item goes straight there.
+	// The left menu's Newsroom item opens the Newsroom in a new tab, like the other Newsroom links.
+	public static function menu_new_tab() {
+		$url = self::newsroom_url();
+		if ( ! $url || ! current_user_can( 'edit_posts' ) ) {
+			return;
+		}
+		echo '<script>(function(){var a=document.querySelector("#toplevel_page_newsroom-open > a");if(a){a.href=' . wp_json_encode( esc_url_raw( $url ) ) . ';a.target="_blank";a.rel="noopener";}})();</script>';
+	}
+
+	// Without scripts, the left menu's Newsroom item goes straight there.
 	public static function open_newsroom() {
 		if ( 'newsroom-open' !== ( $_GET['page'] ?? '' ) || ! current_user_can( 'edit_posts' ) ) { // phpcs:ignore WordPress.Security.NonceVerification
 			return;
@@ -105,7 +115,7 @@ final class Newsroom_Connector {
 	public static function row_action( $actions, $post ) {
 		$url = in_array( $post->post_type, self::types(), true ) && current_user_can( 'edit_post', $post->ID ) ? self::article_url( $post->ID ) : '';
 		if ( $url ) {
-			$actions['newsroom'] = '<a href="' . esc_url( $url ) . '">Edit in Newsroom</a>';
+			$actions['newsroom'] = '<a href="' . esc_url( $url ) . '" target="_blank" rel="noopener">Edit in Newsroom</a>';
 		}
 		return $actions;
 	}
