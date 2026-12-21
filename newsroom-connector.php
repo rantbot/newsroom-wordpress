@@ -3,7 +3,7 @@
  * Plugin Name:       Newsroom
  * Plugin URI:        https://github.com/rantbot/newsroom-wordpress
  * Description:       Run this site from your Newsroom. Articles you publish there show up here as posts, with their photo, section, and byline, and posts you write or edit here show up in the Newsroom, so both stay in sync.
- * Version:           1.4.3
+ * Version:           1.4.4
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            High Desert Taste
@@ -602,11 +602,29 @@ final class Newsroom_Connector {
 		);
 	}
 
+	// Posts saved during this request. They're sent once the request is done, because tags,
+	// categories and the photo are often set just after the post itself is saved.
+	private static $changed = array();
+
 	public static function changed( $post_id, $post ) {
 		if ( self::$receiving || ! in_array( $post->post_type, self::types(), true ) || wp_is_post_revision( $post_id ) || wp_is_post_autosave( $post_id ) || in_array( $post->post_status, array( 'auto-draft', 'inherit', 'trash' ), true ) ) {
 			return;
 		}
-		self::notify( array( 'post' => self::export( $post ) ) );
+		if ( ! self::$changed ) {
+			add_action( 'shutdown', array( __CLASS__, 'send_changed' ), 1 );
+		}
+		self::$changed[ (int) $post_id ] = true;
+	}
+
+	public static function send_changed() {
+		foreach ( array_keys( self::$changed ) as $id ) {
+			clean_post_cache( $id );
+			$post = get_post( $id );
+			if ( $post && ! in_array( $post->post_status, array( 'auto-draft', 'inherit', 'trash' ), true ) ) {
+				self::notify( array( 'post' => self::export( $post ) ) );
+			}
+		}
+		self::$changed = array();
 	}
 
 	public static function trashed( $post_id ) {
