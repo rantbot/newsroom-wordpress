@@ -3,7 +3,7 @@
  * Plugin Name:       Newsroom
  * Plugin URI:        https://github.com/rantbot/newsroom-wordpress
  * Description:       Run this site from your Newsroom. Articles you publish there show up here as posts, with their photo, section, and byline, and posts you write or edit here show up in the Newsroom, so both stay in sync.
- * Version:           1.2.0
+ * Version:           1.2.1
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            High Desert Taste
@@ -287,8 +287,17 @@ final class Newsroom_Connector {
 
 	public static function list_posts( WP_REST_Request $request ) {
 		$since = preg_match( '/^\d{4}-\d\d-\d\d$/', (string) $request->get_param( 'since' ) ) ? $request->get_param( 'since' ) : gmdate( 'Y-m-d', time() - 30 * DAY_IN_SECONDS );
+		// a Newsroom that keeps only some sections (Obituaries, say) asks for just those categories
+		$cats = array();
+		foreach ( (array) $request->get_param( 'categories' ) as $name ) {
+			$cat = get_category_by_slug( sanitize_title( (string) $name ) ) ?: get_term_by( 'name', (string) $name, 'category' );
+			if ( $cat ) {
+				$cats[] = (int) $cat->term_id;
+			}
+		}
 		$posts = get_posts(
 			array(
+				'category__in'   => $cats,
 				'post_type'      => 'post',
 				'post_status'    => array( 'publish', 'draft', 'pending', 'future' ),
 				'posts_per_page' => min( 100, max( 1, (int) $request->get_param( 'limit' ) ?: 50 ) ),
