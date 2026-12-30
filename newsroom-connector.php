@@ -3,7 +3,7 @@
  * Plugin Name:       Newsroom
  * Plugin URI:        https://github.com/rantbot/newsroom-wordpress
  * Description:       Run this site from your Newsroom. Articles you publish there show up here as posts, with their photo, section, and byline, and posts you write or edit here show up in the Newsroom, so both stay in sync.
- * Version:           1.6.0
+ * Version:           1.7.0
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            High Desert Taste
@@ -388,6 +388,7 @@ final class Newsroom_Connector {
 				'updates'  => self::health_updates(),
 				'watch'    => self::health_watch( $request->get_param( 'watch' ) ),
 				'payments' => self::health_payments(),
+				'backup'   => self::health_backup(),
 				'fixes'    => self::cache_plugin() ? array( 'cache' ) : array(),
 			)
 		);
@@ -410,6 +411,22 @@ final class Newsroom_Connector {
 			return null;
 		}
 		return array( 'used' => (int) round( 100 - $free / $total * 100 ), 'free' => (int) $free, 'total' => (int) $total );
+	}
+
+	// When the last good backup finished. UpdraftPlus keeps its own record. A server with its own backup
+	// job can write the time to one small file when it succeeds (date +%s), and only that number is read.
+	private static function health_backup() {
+		$last    = 0;
+		$updraft = get_option( 'updraft_last_backup' );
+		if ( is_array( $updraft ) && ! empty( $updraft['success'] ) ) {
+			$last = (int) ( $updraft['backup_time'] ?? 0 );
+		}
+		$file = defined( 'NEWSROOM_BACKUP_FILE' ) ? NEWSROOM_BACKUP_FILE : '/var/log/newsroom-backup.log';
+		$text = @is_readable( $file ) ? @file_get_contents( $file, false, null, 0, 32 ) : ''; // phpcs:ignore WordPress.PHP.NoSilencedErrors
+		if ( preg_match( '/^\s*(\d{10})\s*$/', (string) $text, $m ) && (int) $m[1] <= time() + HOUR_IN_SECONDS ) {
+			$last = max( $last, (int) $m[1] );
+		}
+		return $last ? array( 'last' => $last ) : null;
 	}
 
 	// WordPress's own scheduled tasks that should have run by now, and how late the oldest is, in seconds.
