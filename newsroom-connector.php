@@ -3,7 +3,7 @@
  * Plugin Name:       Newsroom
  * Plugin URI:        https://github.com/rantbot/newsroom-wordpress
  * Description:       Run this site from your Newsroom. Articles you publish there show up here as posts, with their photo, section, and byline, and posts you write or edit here show up in the Newsroom, so both stay in sync.
- * Version:           1.5.0
+ * Version:           1.6.0
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            High Desert Taste
@@ -262,6 +262,7 @@ final class Newsroom_Connector {
 		register_rest_route( self::NS, '/categories', array( 'methods' => 'POST', 'callback' => array( __CLASS__, 'categories' ), 'permission_callback' => array( __CLASS__, 'signed' ) ) );
 		register_rest_route( self::NS, '/post-types', array( 'methods' => 'POST', 'callback' => array( __CLASS__, 'post_types' ), 'permission_callback' => array( __CLASS__, 'signed' ) ) );
 		register_rest_route( self::NS, '/health', array( 'methods' => 'POST', 'callback' => array( __CLASS__, 'health' ), 'permission_callback' => array( __CLASS__, 'signed' ) ) );
+		register_rest_route( self::NS, '/fix', array( 'methods' => 'POST', 'callback' => array( __CLASS__, 'fix' ), 'permission_callback' => array( __CLASS__, 'signed' ) ) );
 		register_rest_route( self::NS, '/disconnect', array( 'methods' => 'POST', 'callback' => array( __CLASS__, 'remote_disconnect' ), 'permission_callback' => array( __CLASS__, 'signed' ) ) );
 	}
 
@@ -324,6 +325,50 @@ final class Newsroom_Connector {
 		return array_merge( array( 'ok' => true ), self::info() );
 	}
 
+	/* ---------- Fixes ---------- */
+
+	// Small fixes someone can press a button for in the Newsroom. Only what's written here can run,
+	// each is harmless to repeat, and none changes posts, settings, or anyone's account.
+	public static function fix( WP_REST_Request $request ) {
+		if ( 'cache' !== $request->get_param( 'what' ) || ! self::cache_plugin() ) {
+			return new WP_Error( 'newsroom_fix', 'This site can’t do that from the Newsroom.', array( 'status' => 400 ) );
+		}
+		// rebuilding every saved page takes some work, so not over and over
+		if ( get_transient( 'newsroom_cache_cleared' ) ) {
+			return array( 'ok' => true, 'message' => 'The saved pages were just cleared, so there’s nothing more to clear. Give it a few minutes.' );
+		}
+		set_transient( 'newsroom_cache_cleared', 1, 10 * MINUTE_IN_SECONDS );
+		switch ( self::cache_plugin() ) {
+			case 'rocket':
+				rocket_clean_domain();
+				break;
+			case 'super':
+				wp_cache_clear_cache();
+				break;
+			case 'w3':
+				w3tc_flush_posts();
+				break;
+			case 'litespeed':
+				do_action( 'litespeed_purge_all' );
+				break;
+		}
+		return array( 'ok' => true, 'message' => 'Done. Readers will see fresh pages within about five minutes.' );
+	}
+
+	// The plugin that keeps saved copies of this site's pages, if it's one this knows how to ask.
+	private static function cache_plugin() {
+		if ( function_exists( 'rocket_clean_domain' ) ) {
+			return 'rocket';
+		}
+		if ( function_exists( 'wp_cache_clear_cache' ) ) {
+			return 'super';
+		}
+		if ( function_exists( 'w3tc_flush_posts' ) ) {
+			return 'w3';
+		}
+		return defined( 'LSCWP_V' ) ? 'litespeed' : '';
+	}
+
 	/* ---------- Health report ---------- */
 
 	// How the site is doing, for the Newsroom's Site screen. It only reads. It sends counts, dates,
@@ -343,6 +388,7 @@ final class Newsroom_Connector {
 				'updates'  => self::health_updates(),
 				'watch'    => self::health_watch( $request->get_param( 'watch' ) ),
 				'payments' => self::health_payments(),
+				'fixes'    => self::cache_plugin() ? array( 'cache' ) : array(),
 			)
 		);
 	}
