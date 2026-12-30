@@ -261,6 +261,7 @@ final class Newsroom_Connector {
 		register_rest_route( self::NS, '/authors', array( 'methods' => 'POST', 'callback' => array( __CLASS__, 'authors' ), 'permission_callback' => array( __CLASS__, 'signed' ) ) );
 		register_rest_route( self::NS, '/categories', array( 'methods' => 'POST', 'callback' => array( __CLASS__, 'categories' ), 'permission_callback' => array( __CLASS__, 'signed' ) ) );
 		register_rest_route( self::NS, '/post-types', array( 'methods' => 'POST', 'callback' => array( __CLASS__, 'post_types' ), 'permission_callback' => array( __CLASS__, 'signed' ) ) );
+		register_rest_route( self::NS, '/health', array( 'methods' => 'POST', 'callback' => array( __CLASS__, 'health' ), 'permission_callback' => array( __CLASS__, 'signed' ) ) );
 		register_rest_route( self::NS, '/disconnect', array( 'methods' => 'POST', 'callback' => array( __CLASS__, 'remote_disconnect' ), 'permission_callback' => array( __CLASS__, 'signed' ) ) );
 	}
 
@@ -321,6 +322,155 @@ final class Newsroom_Connector {
 
 	public static function ping() {
 		return array_merge( array( 'ok' => true ), self::info() );
+	}
+
+	/* ---------- Health report ---------- */
+
+	// How the site is doing, for the Newsroom's Site screen. It only reads. It sends counts, dates,
+	// and plugin names, never anything about a subscriber.
+	public static function health( WP_REST_Request $request ) {
+		global $wpdb;
+		return array_merge(
+			array( 'ok' => true ),
+			self::info(),
+			array(
+				'time'     => gmdate( 'c' ),
+				'timezone' => wp_timezone_string(),
+				'php'      => PHP_VERSION,
+				'database' => '1' === (string) self::quiet_var( 'SELECT 1' ) ? $wpdb->db_version() : null,
+				'disk'     => self::health_disk(),
+				'tasks'    => self::health_tasks(),
+				'updates'  => self::health_updates(),
+				'watch'    => self::health_watch( $request->get_param( 'watch' ) ),
+				'payments' => self::health_payments(),
+			)
+		);
+	}
+
+	// One value from the database. A missing table or column gives null instead of an error on the page.
+	private static function quiet_var( $sql ) {
+		global $wpdb;
+		$was   = $wpdb->suppress_errors( true );
+		$value = $wpdb->get_var( $sql ); // phpcs:ignore WordPress.DB.PreparedSQL
+		$wpdb->suppress_errors( $was );
+		return $value;
+	}
+
+	// Null when the host doesn't let PHP ask.
+	private static function health_disk() {
+		$free  = function_exists( 'disk_free_space' ) ? @disk_free_space( ABSPATH ) : false; // phpcs:ignore WordPress.PHP.NoSilencedErrors
+		$total = function_exists( 'disk_total_space' ) ? @disk_total_space( ABSPATH ) : false; // phpcs:ignore WordPress.PHP.NoSilencedErrors
+		if ( ! $free || ! $total ) {
+			return null;
+		}
+		return array( 'used' => (int) round( 100 - $free / $total * 100 ), 'free' => (int) $free, 'total' => (int) $total );
+	}
+
+	// WordPress's own scheduled tasks that should have run by now, and how late the oldest is, in seconds.
+	private static function health_tasks() {
+		$late   = 0;
+		$oldest = 0;
+		foreach ( (array) _get_cron_array() as $ts => $hooks ) {
+			$behind = time() - (int) $ts;
+			if ( is_array( $hooks ) && $behind > 15 * MINUTE_IN_SECONDS ) {
+				$late  += count( $hooks );
+				$oldest = max( $oldest, $behind );
+			}
+		}
+		return array( 'late' => $late, 'oldest' => $oldest );
+	}
+
+	// Updates WordPress already knows about. This never goes looking for new ones.
+	private static function health_updates() {
+		$plugins = array();
+		$known   = get_site_transient( 'update_plugins' );
+		foreach ( (array) ( $known->response ?? array() ) as $file => $u ) {
+			$path      = WP_PLUGIN_DIR . '/' . $file;
+			$data      = is_file( $path ) ? get_file_data( $path, array( 'name' => 'Plugin Name', 'version' => 'Version' ) ) : array();
+			$plugins[] = array( 'name' => (string) ( $data['name'] ?? '' ) ?: dirname( $file ), 'from' => (string) ( $data['version'] ?? '' ), 'to' => (string) ( ( (object) $u )->new_version ?? '' ) );
+		}
+		$themes = get_site_transient( 'update_themes' );
+		$core   = '';
+		foreach ( (array) ( get_site_transient( 'update_core' )->updates ?? array() ) as $u ) {
+			if ( 'upgrade' === ( $u->response ?? '' ) ) {
+				$core = (string) ( $u->current ?? '' );
+				break;
+			}
+		}
+		return array( 'wordpress' => $core, 'plugins' => $plugins, 'themes' => count( (array) ( $themes->response ?? array() ) ) );
+	}
+
+	// Posts that should keep coming, like a daily roundup. The Newsroom names each one by words in its
+	// headline, a category, or both, and gets back when each was published over the last 45 days.
+	private static function health_watch( $items ) {
+		global $wpdb;
+		$out = array();
+		foreach ( array_slice( is_array( $items ) ? $items : array(), 0, 10 ) as $item ) {
+			$id       = sanitize_key( (string) ( $item['id'] ?? '' ) );
+			$headline = trim( sanitize_text_field( (string) ( $item['headline'] ?? '' ) ) );
+			$category = trim( sanitize_text_field( (string) ( $item['category'] ?? '' ) ) );
+			if ( ! $id || ( ! $headline && ! $category ) ) {
+				continue;
+			}
+			$join  = '';
+			$where = $wpdb->prepare( "p.post_type = 'post' AND p.post_status = 'publish' AND p.post_date >= %s", gmdate( 'Y-m-d H:i:s', time() - 45 * DAY_IN_SECONDS ) );
+			if ( $headline ) {
+				$where .= $wpdb->prepare( ' AND p.post_title LIKE %s', '%' . $wpdb->esc_like( $headline ) . '%' );
+			}
+			if ( $category ) {
+				$cat = get_category_by_slug( sanitize_title( $category ) ) ?: get_term_by( 'name', $category, 'category' );
+				if ( ! $cat ) {
+					$out[ $id ] = array( 'error' => 'category' );
+					continue;
+				}
+				$join = $wpdb->prepare( " INNER JOIN {$wpdb->term_relationships} r ON r.object_id = p.ID AND r.term_taxonomy_id = %d", $cat->term_taxonomy_id );
+			}
+			$dates      = $wpdb->get_col( "SELECT p.post_date_gmt FROM {$wpdb->posts} p{$join} WHERE {$where} ORDER BY p.post_date DESC LIMIT 100" ); // phpcs:ignore WordPress.DB.PreparedSQL
+			$out[ $id ] = array(
+				'published' => array_map(
+					function ( $d ) {
+						return str_replace( ' ', 'T', $d ) . 'Z';
+					},
+					$dates
+				),
+			);
+		}
+		return (object) $out;
+	}
+
+	// MemberPress payments, as counts. Null on a site without MemberPress.
+	private static function health_payments() {
+		global $wpdb;
+		$t = $wpdb->prefix . 'mepr_transactions';
+		if ( self::quiet_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $wpdb->esc_like( $t ) ) ) !== $t ) {
+			return null;
+		}
+		$was  = $wpdb->suppress_errors( true );
+		$rows = $wpdb->get_results( $wpdb->prepare( "SELECT DATE(created_at) AS day, SUM(status = 'complete') AS paid, SUM(status = 'failed') AS failed FROM {$t} WHERE created_at >= %s AND total > 0 AND status IN ('complete','failed') GROUP BY DATE(created_at) ORDER BY day", gmdate( 'Y-m-d 00:00:00', time() - 45 * DAY_IN_SECONDS ) ) ); // phpcs:ignore WordPress.DB.PreparedSQL
+		$bad  = $wpdb->last_error;
+		$wpdb->suppress_errors( $was );
+		// MemberPress changed its tables, so say that instead of looking like nobody is paying
+		if ( $bad ) {
+			return array( 'error' => 'memberpress' );
+		}
+		$last = self::quiet_var( "SELECT MAX(created_at) FROM {$t} WHERE status = 'complete' AND total > 0" );
+		// people whose card failed this week and who haven't paid since, each counted once
+		$failing = self::quiet_var(
+			$wpdb->prepare(
+				"SELECT COUNT(DISTINCT f.user_id) FROM {$t} f WHERE f.status = 'failed' AND f.created_at >= %s AND NOT EXISTS (SELECT 1 FROM {$t} c WHERE c.user_id = f.user_id AND c.status = 'complete' AND c.created_at > f.created_at)", // phpcs:ignore WordPress.DB.PreparedSQL
+				gmdate( 'Y-m-d H:i:s', time() - 7 * DAY_IN_SECONDS )
+			)
+		);
+		return array(
+			'last_paid'     => $last ? str_replace( ' ', 'T', $last ) . 'Z' : null,
+			'cards_failing' => null === $failing ? null : (int) $failing,
+			'days'          => array_map(
+				function ( $r ) {
+					return array( 'day' => $r->day, 'paid' => (int) $r->paid, 'failed' => (int) $r->failed );
+				},
+				(array) $rows
+			),
+		);
 	}
 
 	public static function remote_disconnect() {
