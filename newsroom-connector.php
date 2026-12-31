@@ -3,7 +3,7 @@
  * Plugin Name:       Newsroom
  * Plugin URI:        https://github.com/rantbot/newsroom-wordpress
  * Description:       Run this site from your Newsroom. Articles you publish there show up here as posts, with their photo, section, and byline, and posts you write or edit here show up in the Newsroom, so both stay in sync.
- * Version:           1.7.0
+ * Version:           1.7.1
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            High Desert Taste
@@ -417,7 +417,8 @@ final class Newsroom_Connector {
 	// job can write the time to one small file when it succeeds (date +%s), and only that number is read.
 	private static function health_backup() {
 		$last    = 0;
-		$updraft = get_option( 'updraft_last_backup' );
+		// UpdraftPlus leaves its last-backup setting behind when it's removed, so only trust it while it's running
+		$updraft = class_exists( 'UpdraftPlus' ) ? get_option( 'updraft_last_backup' ) : null;
 		if ( is_array( $updraft ) && ! empty( $updraft['success'] ) ) {
 			$last = (int) ( $updraft['backup_time'] ?? 0 );
 		}
@@ -425,6 +426,22 @@ final class Newsroom_Connector {
 		$text = @is_readable( $file ) ? @file_get_contents( $file, false, null, 0, 32 ) : ''; // phpcs:ignore WordPress.PHP.NoSilencedErrors
 		if ( preg_match( '/^\s*(\d{10})\s*$/', (string) $text, $m ) && (int) $m[1] <= time() + HOUR_IN_SECONDS ) {
 			$last = max( $last, (int) $m[1] );
+		}
+		// a server's own nightly job may keep a plain log instead (SCDN's database backup writes /var/log/scdn-db-backup.log).
+		// If WordPress can read it and its last line doesn't report a failure, the time it was written is the last backup.
+		$logs = defined( 'NEWSROOM_BACKUP_LOGS' ) ? (array) NEWSROOM_BACKUP_LOGS : array( '/var/log/scdn-db-backup.log' );
+		foreach ( $logs as $log ) {
+			if ( ! @is_readable( $log ) ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors
+				continue;
+			}
+			$size = (int) @filesize( $log ); // phpcs:ignore WordPress.PHP.NoSilencedErrors
+			$tail = (string) @file_get_contents( $log, false, null, max( 0, $size - 2048 ) ); // phpcs:ignore WordPress.PHP.NoSilencedErrors
+			$rows = array_values( array_filter( array_map( 'trim', explode( "\n", $tail ) ) ) );
+			$end  = $rows ? end( $rows ) : '';
+			$when = (int) @filemtime( $log ); // phpcs:ignore WordPress.PHP.NoSilencedErrors
+			if ( '' !== $end && ! preg_match( '/error|fail|denied|refused|cannot|could not|not found/i', $end ) && $when <= time() + HOUR_IN_SECONDS ) {
+				$last = max( $last, $when );
+			}
 		}
 		return $last ? array( 'last' => $last ) : null;
 	}
